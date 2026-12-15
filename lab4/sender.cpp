@@ -1,32 +1,57 @@
-#include <cstdlib>
-#include <fstream>
+#include <cstring>
 #include <iostream>
 #include <string>
-#include <cstring>
 #include <windows.h>
 
 #define MAX_MSG 20
+
 struct Header { int head, tail, count, cap; };
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) { std::cout << "usage: sender.exe <file>\n"; return 1; }
+    if (argc < 2)
+    {
+        std::cout << "usage: sender.exe <file>\n";
+        return 1;
+    }
     std::string filename = argv[1];
 
     HANDLE hFile = CreateFileA(filename.c_str(), GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) { std::cout << "no file\n"; return 1; }
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        std::cout << "no file\n";
+        return 1;
+    }
 
     HANDLE hMap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, "MsgQ_map");
-    char* base  = (char*)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    Header* h   = (Header*)base;
+    if (!hMap)
+    {
+        std::cout << "no queue\n";
+        CloseHandle(hFile);
+        return 1;
+    }
+    char* base = (char*)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!base)
+    {
+        std::cout << "cannot map queue\n";
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        return 1;
+    }
+    Header* h = (Header*)base;
 
-    HANDLE mx    = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE,     FALSE, "MsgQ_mx");
+    HANDLE mx    = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, "MsgQ_mx");
     HANDLE items = OpenSemaphoreA(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, "MsgQ_items");
     HANDLE slots = OpenSemaphoreA(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, "MsgQ_slots");
     HANDLE ready = OpenSemaphoreA(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, "MsgQ_ready");
     HANDLE stop  = OpenEventA(SYNCHRONIZE, FALSE, "MsgQ_stop");
+    if (!mx || !items || !slots || !ready || !stop)
+    {
+        std::cout << "cannot open queue objects\n";
+        return 1;
+    }
 
     ReleaseSemaphore(ready, 1, NULL);
 
@@ -35,23 +60,41 @@ int main(int argc, char** argv)
     {
         if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
         {
-            std::cout << "receiver stopped\n"; break;
+            std::cout << "receiver stopped\n";
+            break;
         }
-        std::cout << "(s)end/(q)uit: ";
-        std::cin >> c;
-        if (c == "q") break;
-        if (c != "s") continue;
 
-        std::cin.ignore();
+        std::cout << "(s)end/(q)uit: ";
+        if (!(std::cin >> c))
+            break;
+        if (c == "q")
+            break;
+        if (c != "s")
+            continue;
+
+        std::cin.ignore(10000, '\n');
         std::string msg;
         std::cout << "msg: ";
         std::getline(std::cin, msg);
-        if ((int)msg.size() >= MAX_MSG) { std::cout << "too long!\n"; continue; }
+        if (!std::cin)
+            break;
+        if (msg.size() >= MAX_MSG)
+        {
+            std::cout << "too long!\n";
+            continue;
+        }
 
         HANDLE w[2] = { slots, stop };
-        if (WaitForMultipleObjects(2, w, FALSE, INFINITE) != WAIT_OBJECT_0)
+        DWORD r = WaitForMultipleObjects(2, w, FALSE, 0);
+        if (r == WAIT_TIMEOUT)
         {
-            std::cout << "receiver stopped\n"; break;
+            std::cout << "queue is full, waiting for receiver...\n" << std::flush;
+            r = WaitForMultipleObjects(2, w, FALSE, INFINITE);
+        }
+        if (r != WAIT_OBJECT_0)
+        {
+            std::cout << "receiver stopped\n";
+            break;
         }
 
         WaitForSingleObject(mx, INFINITE);
@@ -66,10 +109,13 @@ int main(int argc, char** argv)
         std::cout << "sent\n";
     }
 
-    UnmapViewOfFile(base);
-    CloseHandle(hMap);   CloseHandle(hFile);
-    CloseHandle(mx);     CloseHandle(items);
-    CloseHandle(slots);  CloseHandle(ready);
+    CloseHandle(mx);
+    CloseHandle(items);
+    CloseHandle(slots);
+    CloseHandle(ready);
     CloseHandle(stop);
+    UnmapViewOfFile(base);
+    CloseHandle(hMap);
+    CloseHandle(hFile);
     return 0;
 }

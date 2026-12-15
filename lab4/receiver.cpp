@@ -6,54 +6,85 @@
 #include <windows.h>
 
 #define MAX_MSG 20
+#define ENV_VAR "Aleksandrovich"
+
 struct Header { int head, tail, count, cap; };
 
 int main()
 {
-    std::string filename;
-    int records, size, q;
+    int q;
     while (true)
     {
-        std::cout << "enter filename from terminal(1) or env file(2): ";
+        std::cout << "enter filename from terminal(1) or env(2): ";
         if (std::cin >> q && (q == 1 || q == 2))
-        {
             break;
-        }
-        std::cout << "wrong input!";
+        if (std::cin.eof())
+            return 1;
+        std::cin.clear();
+        std::cin.ignore(10000, '\n');
+        std::cout << "wrong input!\n";
     }
+
+    std::string filename;
     if (q == 1)
     {
         std::cout << "enter filename: ";
-        std::cin >> filename;
+        std::cin.ignore(10000, '\n');
+        std::getline(std::cin, filename);
     }
     else
     {
-        const char *path = std::getenv("Aleksandrovich");
-        if (!path)
+        char* value = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&value, &len, ENV_VAR) != 0 || !value || !*value)
         {
-            std::cout << "env variable not found!";
+            std::cout << "env variable not found!\n";
             return 1;
         }
-        std::ifstream fi(path);
-        fi >> filename;
+        filename = value;
+        free(value);
     }
+
+    int records = 0, size = 0;
     std::cout << "enter number of records: ";
     std::cin >> records;
     std::cout << "enter number of sender processes: ";
     std::cin >> size;
+    if (records <= 0 || size <= 0)
+    {
+        std::cout << "wrong input!\n";
+        return 1;
+    }
 
     long long total = sizeof(Header) + (long long)records * MAX_MSG;
-    {
-        std::ofstream fin(filename, std::ios::binary);
-        fin.seekp(total - 1);
-        fin.put(0);
-    }
+    std::ofstream fin(filename, std::ios::binary);
+    fin.seekp(total - 1);
+    fin.put(0);
+    fin.close();
+
     HANDLE hFile = CreateFileA(filename.c_str(), GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, 0, NULL);
-    HANDLE hMap  = CreateFileMappingA(hFile, NULL, PAGE_READWRITE, 0,
-                                      (DWORD)total, "MsgQ_map");
-    char* base   = (char*)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        std::cout << "cannot open file\n";
+        return 1;
+    }
+
+    SetLastError(0);
+    HANDLE hMap = CreateFileMappingA(hFile, NULL, PAGE_READWRITE, 0,
+                                     (DWORD)total, "MsgQ_map");
+    if (!hMap || GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        std::cout << "cannot create queue\n";
+        return 1;
+    }
+    char* base = (char*)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!base)
+    {
+        std::cout << "cannot map file\n";
+        return 1;
+    }
     memset(base, 0, (size_t)total);
     Header* h = (Header*)base;
     h->cap = records;
@@ -63,43 +94,81 @@ int main()
     HANDLE slots = CreateSemaphoreA(NULL, records, records, "MsgQ_slots");
     HANDLE ready = CreateSemaphoreA(NULL, 0, size, "MsgQ_ready");
     HANDLE stop  = CreateEventA(NULL, TRUE, FALSE, "MsgQ_stop");
-
-    std::string command = "sender.exe " + filename;
-    for (int i = 0; i < size; ++i)
+    if (!mx || !items || !slots || !ready || !stop)
     {
-        STARTUPINFOA si = { sizeof(si) };
-        PROCESS_INFORMATION pi;
-        CreateProcessA(NULL, command.data(), NULL, NULL, TRUE, 0, NULL, NULL,
-                       &si[i], &pi[i]);
-        
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+        std::cout << "cannot create sync objects\n";
+        return 1;
     }
-    
-    for (int i = 0; i < size; ++i) WaitForSingleObject(ready, INFINITE);
+
+    std::vector<PROCESS_INFORMATION> procs;
+    std::string command = "sender.exe \"" + filename + "\"";
+    bool ok = true;
+    for (int i = 0; i < size && ok; ++i)
+    {
+        std::string cmd = command;
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessA(NULL, &cmd[0], NULL, NULL, FALSE,
+                            CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi))
+        {
+            std::cout << "cannot start sender.exe\n";
+            ok = false;
+            break;
+        }
+        procs.push_back(pi);
+    }
+
+    for (size_t i = 0; ok && i < procs.size(); ++i)
+    {
+        if (WaitForSingleObject(ready, 10000) != WAIT_OBJECT_0)
+        {
+            std::cout << "sender is not ready\n";
+            ok = false;
+        }
+    }
 
     std::string c;
-    while (true) {
-        std::cout << "(r)ead/(q)uit: "; std::cin >> c;
-        if (c == "q") break;
-        if (c != "r") continue;
+    while (ok)
+    {
+        std::cout << "(r)ead/(q)uit: ";
+        if (!(std::cin >> c))
+            break;
+        if (c == "q")
+            break;
+        if (c != "r")
+            continue;
 
-        WaitForSingleObject(items, INFINITE);
-
-                WaitForSingleObject(mx, INFINITE);
+        if (WaitForSingleObject(items, 0) != WAIT_OBJECT_0)
+        {
+            std::cout << "waiting for a message...\n" << std::flush;
+            WaitForSingleObject(items, INFINITE);
+        }
+        WaitForSingleObject(mx, INFINITE);
         char* rec = base + sizeof(Header) + (size_t)h->head * MAX_MSG;
         std::cout << "msg: [" << rec << "]\n";
-        h->head = (h->head + 1) % records;
+        h->head = (h->head + 1) % h->cap;
         h->count--;
         ReleaseMutex(mx);
         ReleaseSemaphore(slots, 1, NULL);
     }
 
     SetEvent(stop);
-    UnmapViewOfFile(base);
-    CloseHandle(hMap);   CloseHandle(hFile);
-    CloseHandle(mx);     CloseHandle(items);
-    CloseHandle(slots);  CloseHandle(ready);
+    for (auto& p : procs)
+    {
+        WaitForSingleObject(p.hProcess, 1000);
+        TerminateProcess(p.hProcess, 0);
+        CloseHandle(p.hThread);
+        CloseHandle(p.hProcess);
+    }
+
+    CloseHandle(mx);
+    CloseHandle(items);
+    CloseHandle(slots);
+    CloseHandle(ready);
     CloseHandle(stop);
-    return 0;
+    UnmapViewOfFile(base);
+    CloseHandle(hMap);
+    CloseHandle(hFile);
+    return ok ? 0 : 1;
 }
